@@ -1,0 +1,333 @@
+package com.example.prayer.alerts
+
+import android.app.NotificationChannel
+import java.util.Calendar
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import com.example.MainActivity
+import com.example.R
+import com.example.ui.i18n.L10n
+import com.example.ui.i18n.S
+
+/**
+ * Fires a per-prayer bell. Bells are always ordinary notifications (no alarm UX):
+ * the adhan bell posts a high-priority notification and the iqama bell a normal one
+ * on its own channel; both follow the shared sound/vibration settings.
+ * Always reschedules the next occurrence afterwards.
+ */
+class PrayerAlertReceiver : BroadcastReceiver() {
+
+    override fun onReceive(context: Context, intent: Intent) {
+        L10n.init(context)
+        val prayer = intent.getIntExtra(PrayerAlertScheduler.EXTRA_PRAYER, -1)
+        val kind = intent.getIntExtra(PrayerAlertScheduler.EXTRA_KIND, PrayerAlertScheduler.KIND_ADHAN)
+        if (prayer !in 0..5) return
+
+        if (kind == PrayerAlertScheduler.KIND_DND_OFF) {
+            restoreDnd(context)
+            return
+        }
+        // 3.3.0: while the full-screen Fajr alarm is on, the Fajr bell does not also notify at the adhan.
+        if (prayer == 0 && kind == PrayerAlertScheduler.KIND_ADHAN &&
+            com.example.fajr.data.FajrPreferences(context).isAlarmEnabled) {
+            android.util.Log.i("FajrBellSuppressed", "fajr adhan bell skipped, full-screen alarm is on")
+            PrayerAlertScheduler.scheduleAll(context)
+            return
+        }
+        if (!PrayerAlertStore.isEnabled(context, prayer)) return
+
+        val nameKey = when (prayer) {
+            0 -> S.PrayerFajr; 1 -> S.PrayerShuruq; 2 -> S.PrayerDhuhr
+            3 -> S.PrayerAsr; 4 -> S.PrayerMaghrib; else -> S.PrayerIsha
+        }
+        val prayerName = if (prayer == 2 && Calendar.getInstance().get(Calendar.DAY_OF_WEEK) == Calendar.FRIDAY) L10n.t(S.PrayerJumuah) else L10n.t(nameKey)
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        val isIqama = kind == PrayerAlertScheduler.KIND_IQAMA
+        val isEarly = kind == PrayerAlertScheduler.KIND_EARLY
+        // 4.0.1 (his report): the pre-adhan reminder used the ADHAN channel, so it rang with the adhan
+        // recording instead of a notification tone. It gets its own channel, like the iqama bell.
+        val baseId = when {
+            isIqama -> IQAMA_CHANNEL
+            isEarly -> EARLY_CHANNEL
+            else -> ALERT_CHANNEL
+        }
+        // A prayer with its own tone/vibration gets its own channel, so it never touches the others.
+        val channelBase = if (PrayerAlertStore.hasOverride(context, prayer)) baseId + "_p" + prayer else baseId
+        val channelId = ensureChannel(context, nm, channelBase, prayer, prayerName)
+        val openIntent = PendingIntent.getActivity(
+            context, 400 + prayer + kind * 10,
+            Intent(context, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val shuruq = prayer == 1
+        val at = intent.getLongExtra(PrayerAlertScheduler.EXTRA_AT, 0L)
+        val now = System.currentTimeMillis()
+        // 4.0 (real bug, his report): the early reminder's text carries TWO arguments (%1$s and
+        // %2$d) and only the prayer name was passed, so String.format threw
+        // MissingFormatArgumentException inside onReceive. The notification was never posted and the
+        // reschedule at the end of onReceive never ran: the pre-adhan reminder could not arrive at
+        // all, in any language, for the five prayers (sunrise used a plain string and worked).
+        // 4.0.1 (his report): the text said "تقترب المغرب (بعد 10 دقيقة)". Two problems: the
+        // sentence was wrong, and the minutes were a frozen snapshot that stopped being true the
+        // next minute. The reminder now always reads "اقتربت صلاة المغرب"; the live countdown is the
+        // notification's own chronometer (setUsesChronometer below), which ticks every second, so a
+        // minute-by-minute text would only duplicate it and cost a wakeup per minute.
+        val text = try {
+            if (isIqama) {
+                L10n.t(S.IqamaNowFmt).format(prayerName)
+            } else if (isEarly) {
+                if (shuruq) L10n.t(S.ShuruqApproaching) else L10n.t(S.PrayerApproachingLateFmt).format(prayerName)
+            } else {
+                if (shuruq) L10n.t(S.ShuruqNow) else L10n.t(S.PrayerNowFmt).format(prayerName)
+            }
+        } catch (t: Throwable) {
+            // A broken translation must never cost the user the notification.
+            android.util.Log.w("PrayerAlertReceiver", "alert text failed, posting the prayer name", t)
+            prayerName
+        }
+        // No setLargeIcon: BitmapFactory.decodeResource on the adaptive-XML launcher icon
+        // returns null on Android 8+, so it never rendered anything.
+        val builder = NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(R.drawable.ic_stat_prayer)
+            .setContentTitle(L10n.rtl(prayerName))
+            .setContentText(L10n.rtl(text))
+            .setPriority(if (isIqama) NotificationCompat.PRIORITY_DEFAULT else NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setContentIntent(openIntent)
+            .setAutoCancel(true)
+        if (isEarly && at > now) {
+            // Native live countdown to the prayer. It never removes itself (3.3.0 behavior):
+            // the adhan notification replaces it when it arrives. A late (deferred) early alarm has
+            // nothing left to count down to, so it posts as a plain reminder.
+            builder.setShowWhen(true).setWhen(at).setUsesChronometer(true).setChronometerCountDown(true)
+        }
+        else {
+            // Adhan and iqama notifications remove themselves 5 minutes after they appear. The system
+            // enforces the timeout (API 26+), so it also works when the app process is gone. This applies
+            // to the full-screen style too: the alert never lingers in the notification list.
+            builder.setTimeoutAfter(5 * 60 * 1000L)
+            // 3.7.0 (his request): "تم أداء الصلاة" straight from the adhan and the iqama notification,
+            // marking the prayer in متتبع الصلوات for the day the notification belongs to.
+            val doneIntent = PendingIntent.getBroadcast(
+                context, 800 + prayer + kind * 10,
+                Intent(context, com.example.receiver.NotificationActionReceiver::class.java)
+                    .setAction(com.example.receiver.NotificationActionReceiver.ACTION_PRAYER_DONE)
+                    .putExtra(com.example.receiver.NotificationActionReceiver.EXTRA_PRAYER, com.example.utils.PrayerTrackerStore.trackerIndexOfAlert(prayer))
+                    .putExtra(com.example.receiver.NotificationActionReceiver.EXTRA_DATE, com.example.utils.PrayerTrackerStore.todayKey())
+                    .putExtra("NOTIFICATION_ID", 400 + prayer + kind * 10),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            if (com.example.utils.PrayerTrackerStore.trackerIndexOfAlert(prayer) >= 0) builder.addAction(0, L10n.rtl(L10n.t(S.PrayerDone)), doneIntent)
+        }
+        if (kind == PrayerAlertScheduler.KIND_ADHAN && PrayerAlertStore.fullScreen(context, prayer)) {
+            val fsIntent = PendingIntent.getActivity(
+                context, 600 + prayer,
+                Intent(context, com.example.prayer.PrayerAlertActivity::class.java)
+                    .putExtra(PrayerAlertScheduler.EXTRA_PRAYER, prayer)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.setCategory(NotificationCompat.CATEGORY_ALARM)
+                .setFullScreenIntent(fsIntent, true)
+            try {
+                context.startActivity(
+                    Intent(context, com.example.prayer.PrayerAlertActivity::class.java)
+                        .putExtra(PrayerAlertScheduler.EXTRA_PRAYER, prayer)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                )
+            } catch (e: Exception) {
+                android.util.Log.w("PrayerAlertReceiver", "could not launch PrayerAlertActivity", e)
+            }
+        }
+        // 4.0: posting the alert can fail (a channel problem, a bad translation, an OEM quirk). The
+        // next occurrence is re-armed in finally so one bad alert never leaves the app silent for
+        // the rest of the day.
+        try {
+            val notification = builder.build()
+            if (kind == PrayerAlertScheduler.KIND_ADHAN) nm.cancel(400 + prayer + PrayerAlertScheduler.KIND_EARLY * 10)
+            nm.notify(400 + prayer + kind * 10, notification)
+            if (kind == PrayerAlertScheduler.KIND_ADHAN && PrayerAlertStore.autoDnd(context, prayer)) {
+                // DND stays on through the iqama and switches itself off 10 minutes later.
+                enableDnd(context, PrayerAlertScheduler.dndOffAt(context, prayer, now))
+            }
+        } catch (t: Throwable) {
+            android.util.Log.w("PrayerAlertReceiver", "posting the alert failed (kind=$kind prayer=$prayer)", t)
+        } finally {
+            // Schedule the next occurrence (tomorrow or later today).
+            PrayerAlertScheduler.scheduleAll(context)
+        }
+    }
+
+    /**
+     * Creates the bell channels, applying the shared tone/vibration settings. Channel
+     * sound/vibration is sticky after creation, so when those settings change the channel
+     * is deleted and recreated (tracked by a stored signature).
+     */
+    internal fun ensureChannel(context: Context, nm: NotificationManager, channelId: String, prayer: Int, prayerName: String): String {
+        if (Build.VERSION.SDK_INT < 26) return channelId
+        val isIqama = channelId.startsWith(IQAMA_CHANNEL)
+        val isEarly = channelId.startsWith(EARLY_CHANNEL)
+        val own = Regex(".*_p\\d$").matches(channelId)
+        val base = L10n.t(
+            when {
+                isIqama -> S.IqamaReminder
+                isEarly -> S.NotifReminder
+                else -> S.AdhanReminder
+            }
+        )
+        val name = if (own) "$base - $prayerName" else base
+        val channel = NotificationChannel(
+            channelId, name,
+            if (isIqama) NotificationManager.IMPORTANCE_DEFAULT else NotificationManager.IMPORTANCE_HIGH
+        )
+        channel.setShowBadge(true)
+        // 3.7.0: a prayer with its own choice gets its own channel and follows it exactly - a custom
+        // adhan, the app settings it follows, or silence. Channels without an own choice stay shared
+        // and follow the app settings, so one prayer's custom adhan never leaks into the others.
+        // The adhan bell rings the chosen adhan recording. The iqama bell and the pre-adhan reminder
+        // are ordinary notifications: they take the app's notification tone, never an adhan file.
+        val appTone = if (com.example.utils.NotifPrefs.alertMode(context) == com.example.utils.NotifPrefs.MODE_SILENT) ""
+        else if (isIqama || isEarly) com.example.utils.NotifPrefs.tone(context)
+        else com.example.utils.AdhanSounds.toneFor(context) ?: com.example.utils.NotifPrefs.tone(context)
+        // 4.0.1 (his report): with DND on, the iqama bell never appeared. The adhan and iqama bells
+        // ask to bypass DND, which Android honours only when the app holds the notification policy
+        // access (the same permission the auto-silence option needs). The pre-adhan reminder stays a
+        // quiet notification: it is not a prayer bell and must not break a silence the user chose.
+        val bypass = !isEarly && com.example.utils.NotificationAccess.granted(context)
+        val appVibOnly = com.example.utils.NotifPrefs.vibrationOnly(context)
+        val appVib = com.example.utils.NotifPrefs.vibration(context)
+        if (own) {
+            // 4.0: silence now has two shapes - "no sound + vibration" and a fully silent
+            // notification - so the channel takes both values from the prayer's own mode.
+            val mode = PrayerAlertStore.soundMode(context, prayer)
+            val silent = if (isIqama) mode == PrayerAlertStore.SOUND_NOTIFY_ONLY || mode == PrayerAlertStore.SOUND_SILENT
+            else PrayerAlertStore.alertSilent(context, prayer)
+            // A prayer with its own adhan choice keeps it for the adhan bell only; its reminder and
+            // iqama bells stay on the notification tone.
+            val tone = if (silent) "" else if (isIqama || isEarly) appTone else PrayerAlertStore.alertTone(context, prayer)
+            return com.example.utils.NotifPrefs.configureChannel(
+                context, nm, channel, tone,
+                PrayerAlertStore.alertVibrate(context, prayer),
+                PrayerAlertStore.alertVibOnly(context, prayer),
+                bypass
+            )
+        }
+        return com.example.utils.NotifPrefs.configureChannel(context, nm, channel, appTone, appVib, appVibOnly, bypass)
+    }
+
+    private fun enableDnd(context: Context, offAt: Long) = Companion.enableDnd(context, offAt)
+    private fun restoreDnd(context: Context) = Companion.restoreDnd(context)
+
+    companion object {
+        const val ALERT_CHANNEL = "prayer_alerts_channel"
+        const val IQAMA_CHANNEL = "iqama_reminders_channel"
+        /** 4.0.1: the pre-adhan reminder's own channel, so it rings a notification tone, not the adhan. */
+        const val EARLY_CHANNEL = "prayer_early_channel"
+        private const val CHANNEL_PREFS = "bell_channels"
+        internal const val DND_PREFS = "prayer_dnd_state"
+        internal const val KEY_DND_BY_US = "dnd_enabled_by_app"
+        internal const val KEY_DND_PREV = "dnd_previous_filter"
+        internal const val KEY_DND_OFF_AT = "dnd_off_at"
+
+        /**
+         * Auto-DND at the adhan: remembers the interruption filter the phone was in and that THIS
+         * app turned DND on, so [restoreDnd] can put the user's own mode back instead of blindly
+         * forcing INTERRUPTION_FILTER_ALL over whatever the phone had before.
+         */
+        /** Kept for callers that do not know the off moment (0 = no deadline stored). */
+        @JvmStatic internal fun enableDnd(context: Context) = enableDnd(context, 0L)
+
+        @JvmStatic internal fun enableDnd(context: Context, offAt: Long) {
+            try {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                if (nm.isNotificationPolicyAccessGranted) {
+                    val prev = nm.currentInterruptionFilter
+                    nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_PRIORITY)
+                    context.getSharedPreferences(DND_PREFS, Context.MODE_PRIVATE).edit()
+                        .putBoolean(KEY_DND_BY_US, true)
+                        .putInt(KEY_DND_PREV, prev)
+                        .putLong(KEY_DND_OFF_AT, offAt)
+                        .apply()
+                }
+            } catch (t: Throwable) {
+                android.util.Log.w("PrayerAlertReceiver", "enable DND failed", t)
+            }
+        }
+
+        /**
+         * Iqama-time DND-off. Only acts when this app turned DND on (otherwise it was never ours to
+         * undo - e.g. the full-screen Fajr alarm suppressed the adhan bell, so DND was never enabled).
+         * If the user changed the mode by hand meanwhile (anything other than the PRIORITY we set) that choice is kept.
+         */
+        @JvmStatic internal fun restoreDnd(context: Context) {
+            try {
+                val p = context.getSharedPreferences(DND_PREFS, Context.MODE_PRIVATE)
+                if (!p.getBoolean(KEY_DND_BY_US, false)) return
+                p.edit().putBoolean(KEY_DND_BY_US, false).putLong(KEY_DND_OFF_AT, 0L).apply()
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                if (!nm.isNotificationPolicyAccessGranted) return
+                // Only undo what we set: any other current mode (ALL, ALARMS, NONE...) is the user's own choice.
+                if (nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_PRIORITY) return
+                val prev = p.getInt(KEY_DND_PREV, NotificationManager.INTERRUPTION_FILTER_ALL)
+                nm.setInterruptionFilter(
+                    if (prev in NotificationManager.INTERRUPTION_FILTER_ALL..NotificationManager.INTERRUPTION_FILTER_ALARMS)
+                        prev else NotificationManager.INTERRUPTION_FILTER_ALL
+                )
+            } catch (t: Throwable) {
+                android.util.Log.w("PrayerAlertReceiver", "restore DND failed", t)
+            }
+        }
+
+        /**
+         * After a reboot the DND-off alarm is gone (alarms do not survive a restart). If the moment
+         * this app was going to switch DND off has already passed, do it now instead of leaving the
+         * phone silent. Never touches a mode the user set by hand: [restoreDnd] checks that.
+         */
+        @JvmStatic internal fun restoreDndIfOverdue(context: Context) {
+            try {
+                val p = context.getSharedPreferences(DND_PREFS, Context.MODE_PRIVATE)
+                if (!p.getBoolean(KEY_DND_BY_US, false)) return
+                val offAt = p.getLong(KEY_DND_OFF_AT, 0L)
+                if (offAt > 0L && System.currentTimeMillis() >= offAt) restoreDnd(context)
+            } catch (t: Throwable) {
+                android.util.Log.w("PrayerAlertReceiver", "DND catch-up failed", t)
+            }
+        }
+
+        /** Applies the current tone/vibration to the prayer channels right away (shared channels,
+         *  plus one channel per prayer that has its own choice; stale per-prayer channels are removed). */
+        fun refreshChannels(context: Context) {
+            if (Build.VERSION.SDK_INT < 26) return
+            try {
+                L10n.init(context)
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val r = PrayerAlertReceiver()
+                r.ensureChannel(context, nm, ALERT_CHANNEL, 0, "")
+                r.ensureChannel(context, nm, IQAMA_CHANNEL, 0, "")
+                r.ensureChannel(context, nm, EARLY_CHANNEL, 0, "")
+                for (p in 0..5) {
+                    if (PrayerAlertStore.hasOverride(context, p)) {
+                        val nameKey = when (p) {
+                            0 -> S.PrayerFajr; 1 -> S.PrayerShuruq; 2 -> S.PrayerDhuhr
+                            3 -> S.PrayerAsr; 4 -> S.PrayerMaghrib; else -> S.PrayerIsha
+                        }
+                        r.ensureChannel(context, nm, ALERT_CHANNEL + "_p" + p, p, L10n.t(nameKey))
+                        r.ensureChannel(context, nm, IQAMA_CHANNEL + "_p" + p, p, L10n.t(nameKey))
+                        r.ensureChannel(context, nm, EARLY_CHANNEL + "_p" + p, p, L10n.t(nameKey))
+                    } else {
+                        com.example.utils.NotifPrefs.deleteVariants(nm, ALERT_CHANNEL + "_p" + p, null)
+                        com.example.utils.NotifPrefs.deleteVariants(nm, IQAMA_CHANNEL + "_p" + p, null)
+                        com.example.utils.NotifPrefs.deleteVariants(nm, EARLY_CHANNEL + "_p" + p, null)
+                    }
+                }
+            } catch (t: Throwable) { android.util.Log.e("NotifPrefs", "prayer channels failed", t) }
+        }
+    }
+}

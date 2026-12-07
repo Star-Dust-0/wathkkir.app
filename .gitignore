@@ -1,0 +1,13 @@
+.gradle/
+local.properties
+build/
+*.keystore
+*.jks
+*.p12
+
+__pycache__/
+*.pyc
+
+# parity evidence (fetched run artifacts, never commit)
+z*.zip
+z[0-9]*/
